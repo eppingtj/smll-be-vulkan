@@ -9,6 +9,20 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
+SMLL 0.14 and this package need Mach 8.24.10 or newer in the 8 series.
+
+### Added
+
+- Attention runs as one command for prompts with heads of depth 64 or less, and for one or two query rows whose heads share keys and values. On an RTX 2080 SUPER a prompt of 512 tokens takes 8 to 21% less time on SmolLM2, and 135M in `single` goes from 194 to 219 tokens a second. Other shapes keep separate commands ([#46](https://github.com/briar-systems/smll-be-vulkan/issues/46)).
+
+### Changed
+
+- Elementwise operations with a 16-bit output write two elements at a time where the output lies side by side, without atomics ([#87](https://github.com/briar-systems/smll-be-vulkan/issues/87)).
+- Large products of `half` and `bfloat` use small tiles where the last round of workgroups would leave cores idle. On a Radeon 8060S SmolLM2-1.7B in `half` reads 34% more tokens a second of a 512-token prompt. On an RTX 2080 SUPER such prompts take 2 to 4% longer, which the attention above more than makes up for ([#86](https://github.com/briar-systems/smll-be-vulkan/issues/86)).
+- The backend moves to SMLL 0.14.
+
 ## [0.13.0] - 2026-12-25
 
 ### Added
