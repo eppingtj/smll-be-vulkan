@@ -62,11 +62,13 @@ val SIZES: [_]Size = [_]Size{
 # what a device offers
 # ---
 # sizes:  matrices it multiplies fastest in each format among those with a module, nil where it has none
-# lanes:  invocations of a subgroup, which share each matrix
+# lanes:  requested subgroup size, 32 where supported for wide native subgroups
+# native: the device's native subgroupSize
 # groups: most subgroups of a workgroup
 pub rec Offer {
     sizes:  [FORMATS]*Size;
     lanes:  u32;
+    native: u32;
     groups: u32;
 }
 
@@ -181,6 +183,13 @@ fun extended(listed: *vk.ExtensionProperties, count: u32, name: *u8) u1 {
     ret 0;
 }
 
+# subgroup size requested for cooperative pipelines; narrows wide native subgroups to 32 where supported,
+# since all vectorized cooperative-matrix prefetch paths require 32-lane subgroups
+fun choose_lanes(native: u32, min_lanes: u32, max_lanes: u32) u32 {
+    if (native > 32 && min_lanes > 0 && min_lanes <= 32 && max_lanes >= 32) { ret 32; }
+    ret native;
+}
+
 # what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module
 # ---
 # version: Vulkan version of the device
@@ -215,8 +224,10 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
 
     # a workgroup is several subgroups, which stage the operands in its shared memory
     val limits: *vk.PhysicalDeviceLimits = ?properties.properties.limits;
-    if (subgroup.subgroupSize == 0 || limits.maxComputeSharedMemorySize < L.STAGED * $size_of(u32)) { ret none; }
-    var groups: u32 = limits.maxComputeWorkGroupInvocations / subgroup.subgroupSize;
+    val native: u32                      = subgroup.subgroupSize;
+    if (native == 0 || limits.maxComputeSharedMemorySize < L.STAGED * $size_of(u32)) { ret none; }
+    val lanes:  u32 = choose_lanes(native, control.minSubgroupSize, control.maxSubgroupSize);
+    var groups: u32 = limits.maxComputeWorkGroupInvocations / lanes;
     if (groups > control.maxComputeWorkgroupSubgroups) { groups = control.maxComputeWorkgroupSubgroups; }
     if (groups < L.SMALL_GROUPS)                       { ret none; }
 
@@ -231,7 +242,7 @@ pub fun offer(api: *vk.InstanceDispatch, physical: vk.PhysicalDevice, version: u
     }
     if (api.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physical, ?count, listed) != vk.SUCCESS) { ret none; }
 
-    var out:    Offer = Offer{lanes: subgroup.subgroupSize, groups: groups};
+    var out:    Offer = Offer{lanes: lanes, native: native, groups: groups};
     var format: u32   = 0;
     for (format < FORMATS) {
         if (complete(?has, format)) { out.sizes[format] = choose(listed, count::usize, format); }
@@ -254,8 +265,25 @@ pub val SUMS: usize = 8388608;
 
 # fewest large tiles a product takes instead of small ones, where the small ones read an operand unprefetched
 pub val LARGE_TILES: usize = 48;
-# fewest where the small ones prefetch both, below which their finer pieces leave less of the device idle at the end
+# fewest large tiles on native wide-subgroup devices where both operands lie along the contraction (way == 3),
+# below which block_small keeps full 128-byte cache lines and avoids wave tails
 pub val SMALL_LIMIT: usize = 512;
+
+# fewest large tiles required to pick block_large for a product
+#
+# on native 64-lane devices (e.g. Radeon 8060S / RDNA3.5, 40 CUs) running in 32 lanes, block_large with both
+# operands along the contraction (way == 3, BK = 32) loads 64-byte half cache lines across 8 strided rows with
+# twice as many barriers and leaves wave tails below 512 tiles, whereas block_small (BK = 64) loads full
+# 128-byte cache lines and keeps all cores busy; native 32-lane devices (e.g. RTX 2080 SUPER) prefer
+# block_large from LARGE_TILES
+# ---
+# o:   cooperative offer of the device
+# way: operand layout returned by way()
+# ret: minimum large tiles required to select block_large
+pub fun large_limit(o: *Offer, way: u32) usize {
+    if (way == 3 && o.native > 32) { ret SMALL_LIMIT; }
+    ret LARGE_TILES;
+}
 
 # tile and split-K configuration for one cooperative-matrix product
 # ---
@@ -635,5 +663,44 @@ test plan__chooses_tiles_and_splits {
         }
         i = i + 1;
     }
+    ret 0;
+}
+
+test choose_lanes__narrows_wide_subgroups_to_32 {
+    if (choose_lanes(64, 32, 64) != 32) { ret 1; }
+    if (choose_lanes(32, 32, 32) != 32) { ret 2; }
+    if (choose_lanes(64, 64, 64) != 64) { ret 3; }
+    if (choose_lanes(16, 8, 32) != 16)  { ret 4; }
+    if (choose_lanes(64, 0, 64) != 64)  { ret 5; }
+    if (choose_lanes(64, 16, 32) != 32) { ret 6; }
+    if (choose_lanes(64, 16, 16) != 64) { ret 7; }
+    if (choose_lanes(0, 32, 64) != 0)   { ret 8; }
+    ret 0;
+}
+
+test large_limit__routes_by_native_lanes {
+    var o32: Offer = Offer{lanes: 32, native: 32, groups: L.LARGE_GROUPS};
+    var o64: Offer = Offer{lanes: 32, native: 64, groups: L.LARGE_GROUPS};
+    var w64: Offer = Offer{lanes: 64, native: 64, groups: L.LARGE_GROUPS};
+    var o0:  Offer = Offer{lanes: 32, native: 0, groups: L.LARGE_GROUPS};
+
+    if (large_limit(?o32, 3) != LARGE_TILES) { ret 1; }
+    if (large_limit(?o64, 3) != SMALL_LIMIT) { ret 2; }
+    if (large_limit(?w64, 3) != SMALL_LIMIT) { ret 3; }
+    if (large_limit(?o64, 0) != LARGE_TILES) { ret 4; }
+    if (large_limit(?o64, 1) != LARGE_TILES) { ret 5; }
+    if (large_limit(?o64, 2) != LARGE_TILES) { ret 6; }
+    if (large_limit(?o0, 3) != LARGE_TILES)  { ret 7; }
+
+    var a:   B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var b:   B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var y:   B.Buffer  = B.Buffer{dtype: B.DType.half{}};
+    var cmd: B.Command = dense(?a, ?b, ?y, 512, 2048, 2048);
+
+    val p32: Plan = plan(?cmd, ?SIZES[0], L.LARGE_GROUPS, 65535, large_limit(?o32, 3), 64);
+    if (p32.large != 1 || p32.splits != 1 || p32.gx != 16 || p32.gy != 4 || p32.chunk != 2048) { ret 8; }
+
+    val p64: Plan = plan(?cmd, ?SIZES[0], L.LARGE_GROUPS, 65535, large_limit(?o64, 3), 64);
+    if (p64.large != 0 || p64.splits != 1 || p64.gx != 32 || p64.gy != 8 || p64.chunk != 2048) { ret 9; }
     ret 0;
 }

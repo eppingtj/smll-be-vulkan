@@ -24,6 +24,7 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | [`extensions`](#extensions) | extensions the matrices of a device need |
 | [`request`](#request) | ask for the features the matrices of a device need, in a chain for its creation |
 | [`offer`](#offer-1) | what a device offers, which is nothing without the extension, a feature its shaders need or a size with a module |
+| [`large_limit`](#large_limit) | fewest large tiles required to pick block_large for a product |
 | [`plan`](#plan-1) | choose tile size and split-K count for a cooperative-matrix product |
 | [`shared`](#shared) | matrices of a device in the format both operands of a product share, or nil |
 | [`packed_format`](#packed_format) | matrices of a device in the format of the activations of a packed product, or nil |
@@ -43,7 +44,7 @@ Source: [`src/cooperative.mach`](../../src/cooperative.mach)
 | `NONE` | `u32` | `WAYS` |  |
 | `SUMS` | `usize` | `8388608` | sums scratch holds at most, a larger product running without a split of its contraction |
 | `LARGE_TILES` | `usize` | `48` | fewest large tiles a product takes instead of small ones, where the small ones read an operand unprefetched |
-| `SMALL_LIMIT` | `usize` | `512` | fewest where the small ones prefetch both, below which their finer pieces leave less of the device idle at the end |
+| `SMALL_LIMIT` | `usize` | `512` | fewest large tiles on native wide-subgroup devices where both operands lie along the contraction (way == 3), below which block_small keeps full 128-byte cache lines and avoids wave tails |
 | `ALIGNMENT` | `usize` | `16` | bytes the shaders read at once, which a device may want aligned to as many |
 
 ## Types
@@ -78,6 +79,7 @@ one size of matrices, as a product of rows by contracted elements with contracte
 pub rec Offer {
     sizes:  [FORMATS]*Size;
     lanes:  u32;
+    native: u32;
     groups: u32;
 }
 ```
@@ -87,7 +89,8 @@ what a device offers
 | Field | Type | |
 | :--- | :--- | :--- |
 | `sizes` | `[FORMATS]*Size` | matrices it multiplies fastest in each format among those with a module, nil where it has none |
-| `lanes` | `u32` | invocations of a subgroup, which share each matrix |
+| `lanes` | `u32` | requested subgroup size, 32 where supported for wide native subgroups |
+| `native` | `u32` | the device's native subgroupSize |
 | `groups` | `u32` | most subgroups of a workgroup |
 
 ### Features
@@ -169,6 +172,26 @@ what a device offers, which is nothing without the extension, a feature its shad
 | :--- | :--- |
 | `version` | Vulkan version of the device |
 | `scratch` | tape for the lists the driver fills |
+
+### large_limit
+
+```mach
+pub fun large_limit(o: *Offer, way: u32) usize
+```
+
+fewest large tiles required to pick block_large for a product
+
+on native 64-lane devices (e.g. Radeon 8060S / RDNA3.5, 40 CUs) running in 32 lanes, block_large with both
+operands along the contraction (way == 3, BK = 32) loads 64-byte half cache lines across 8 strided rows with
+twice as many barriers and leaves wave tails below 512 tiles, whereas block_small (BK = 64) loads full
+128-byte cache lines and keeps all cores busy; native 32-lane devices (e.g. RTX 2080 SUPER) prefer
+block_large from LARGE_TILES
+
+| Parameter | |
+| :--- | :--- |
+| `o` | cooperative offer of the device |
+| `way` | operand layout returned by way() |
+| **returns** | minimum large tiles required to select block_large |
 
 ### plan
 

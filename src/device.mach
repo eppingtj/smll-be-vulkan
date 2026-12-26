@@ -2792,11 +2792,8 @@ fun tiled(d: *Device, c: *B.Command) u1 {
 
 # run a product on cooperative matrices, settling directly to y when splits == 1 or via split-K scratch reduction
 fun matrices(d: *Device, c: *B.Command, s: *L.Shape, size: *C.Size, way: u32, a: *Allocation, b: *Allocation, y: *Allocation) u1 {
-    val batches: usize = c.dims[0] * c.dims[1];
-    # block_small only prefetches when both operands lie along the contraction
-    var large_min: usize = C.LARGE_TILES;
-    if (way == 3) { large_min = C.SMALL_LIMIT; }
-    val p: C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, large_min, (4 * size.deep)::usize);
+    val batches: usize  = c.dims[0] * c.dims[1];
+    val p:       C.Plan = C.plan(c, size, d.matrices.groups, d.limits.maxComputeWorkGroupCount[2]::usize, C.large_limit(?d.matrices, way), (4 * size.deep)::usize);
 
     if (p.splits > 1) {
         if (!reserve(d, batches * p.splits * c.dims[2] * c.dims[3] * WORD)) { ret 0; }
